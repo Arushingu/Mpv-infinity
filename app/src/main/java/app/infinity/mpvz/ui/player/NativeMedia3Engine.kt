@@ -2038,7 +2038,7 @@ class NativeMedia3Engine internal constructor(
     return true
   }
 
-  @OptIn(UnstableApi::class)
+  @androidx.annotation.OptIn(UnstableApi::class)
   private fun emitLocalBufferingStallError(stallDurationMs: Long) {
     val currentItem = player.currentMediaItem ?: return
     val itemToken = PlaybackItemEpochPolicy.tokenFromMediaItemTag(currentItem.localConfiguration?.tag) ?: return
