@@ -5879,14 +5879,14 @@ class PlayerViewModel(
     showUpdate: Boolean = true,
     persistGlobal: Boolean = true,
   ) {
-    val attachedHost = hostOrNull
-    if (attachedHost?.isNativeEngineActive() == true) {
-      attachedHost.nativeSetCustomAspectRatio(ratio)
+    val host = hostOrNull
+    if (host?.isNativeEngineActive() == true) {
+      host.nativeSetCustomAspectRatio(ratio)
       if (persistGlobal) playerPreferences.lastCustomAspectRatio.set(ratio.toFloat())
       _currentAspectRatio.value = ratio
       if (showUpdate) {
         playerUpdate.value = PlayerUpdates.AspectRatio
-        attachedHost.onVideoAspectChanged()
+        host.onVideoAspectChanged()
       }
       return
     }
@@ -5898,7 +5898,7 @@ class PlayerViewModel(
     _currentAspectRatio.value = ratio
     if (showUpdate) {
       playerUpdate.value = PlayerUpdates.AspectRatio
-      attachedHost?.onVideoAspectChanged()
+      host?.onVideoAspectChanged()
     }
   }
 
