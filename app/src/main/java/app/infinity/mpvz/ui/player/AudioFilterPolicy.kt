@@ -107,6 +107,27 @@ object AudioFilterPolicy {
     return filterList.joinToString(",")
   }
 
+  fun extractCustomAfFromMpvConf(text: String): String {
+    if (text.isBlank()) return ""
+    return text
+      .lineSequence()
+      .map { it.trim() }
+      .filter {
+        !it.startsWith("#") &&
+          (
+            it.startsWith("af=") ||
+              it.startsWith("af =") ||
+              it.startsWith("af-add=") ||
+              it.startsWith("af-add =") ||
+              it.startsWith("af-append=") ||
+              it.startsWith("af-append =")
+            )
+      }
+      .map { line -> line.substringAfter("=").trim() }
+      .filter { it.isNotBlank() }
+      .joinToString(",")
+  }
+
   fun formatFilterNumber(value: Float): String =
     String.format(Locale.US, "%.2f", value).trimEnd('0').trimEnd('.')
 }

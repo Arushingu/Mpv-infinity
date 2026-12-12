@@ -100,6 +100,20 @@ class AudioFilterPolicyTest {
   }
 
   @Test
+  fun extractsCustomAfEntriesFromMpvConfIgnoringComments() {
+    val conf =
+      """
+      # af=ignored
+      vo=gpu-next
+      af=loudnorm
+      af-add = dynaudnorm
+      af-append=lavfi=[aecho]
+      """.trimIndent()
+    assertEquals("loudnorm,dynaudnorm,lavfi=[aecho]", AudioFilterPolicy.extractCustomAfFromMpvConf(conf))
+    assertEquals("", AudioFilterPolicy.extractCustomAfFromMpvConf("# only comments\nvo=gpu"))
+  }
+
+  @Test
   fun mpvDownmixAndAudioFxContractsAreWired() {
     val mpvView = read("app/src/main/java/app/infinity/mpvz/ui/player/MPVView.kt")
     val viewModel = read("app/src/main/java/app/infinity/mpvz/ui/player/PlayerViewModel.kt")
