@@ -1916,8 +1916,7 @@ class NativeMedia3Engine internal constructor(
   }
 
   fun seekTo(positionMs: Long) {
-    val clamped = NativeSeekBoundsPolicy.clampCommittedSeekTargetMs(positionMs, knownDurationMs())
-    seekDispatcher.commit(clamped)
+    seekDispatcher.commit(positionMs)
     // Seek controls must not enumerate every subtitle/audio metadata entry on the UI thread.
     publishPlaybackSnapshot()
     startTimelineUpdates()
@@ -1928,8 +1927,7 @@ class NativeMedia3Engine internal constructor(
   }
 
   fun seekPreviewTo(positionMs: Long) {
-    val clamped = NativeSeekBoundsPolicy.clampPreviewSeekTargetMs(positionMs, knownDurationMs())
-    seekDispatcher.preview(clamped)
+    seekDispatcher.preview(positionMs)
     publishPlaybackSnapshot()
     startTimelineUpdates()
   }
@@ -2062,10 +2060,12 @@ class NativeMedia3Engine internal constructor(
   /** Desired position for persistence, including a seek that has not reached the player yet. */
   fun positionForPersistenceMs(): Long? {
     if (player.currentMediaItem == null) return null
-    return seekDispatcher.pendingPositionMs
-      ?: pendingSeekDisplayPositionMs
-      ?: initialResumeTargetMs?.takeIf { player.playbackState != Player.STATE_READY }
-      ?: player.currentPosition.coerceAtLeast(0L)
+    val raw =
+      seekDispatcher.pendingPositionMs
+        ?: pendingSeekDisplayPositionMs
+        ?: initialResumeTargetMs?.takeIf { player.playbackState != Player.STATE_READY }
+        ?: player.currentPosition.coerceAtLeast(0L)
+    return NativeSeekBoundsPolicy.clampCommittedSeekTargetMs(raw, knownDurationMs())
   }
 
   fun setLoopA(positionSeconds: Double?) {
