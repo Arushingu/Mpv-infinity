@@ -87,26 +87,19 @@ internal object EmbeddedArtworkResolver {
     })
   }
 
-  private fun decodeFileSampled(
-    path: String,
-    maxEdge: Int = ArtworkMaxEdge,
-  ): Bitmap? = runCatching {
+  private fun decodeFileSampled(path: String): Bitmap? = runCatching {
     // File-backed sidecars can be sampled directly without allocating the full compressed file
     // or applying the smaller cap intended for remote/content streams.
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
     BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
-      inSampleSize = ThumbnailDecodePolicy.sampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
+      inSampleSize = ThumbnailDecodePolicy.sampleSize(bounds.outWidth, bounds.outHeight, ArtworkMaxEdge)
       inPreferredConfig = Bitmap.Config.ARGB_8888
     })
   }.getOrNull()
 
-  private fun decodeUriSampled(
-    context: Context,
-    uri: Uri,
-    maxEdge: Int = ArtworkMaxEdge,
-  ): Bitmap? = runCatching {
+  private fun decodeUriSampled(context: Context, uri: Uri): Bitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.contentResolver.openInputStream(uri)?.use { input ->
       BitmapFactory.decodeStream(input, null, bounds)
@@ -114,7 +107,7 @@ internal object EmbeddedArtworkResolver {
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
 
     val options = BitmapFactory.Options().apply {
-      inSampleSize = ThumbnailDecodePolicy.sampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
+      inSampleSize = ThumbnailDecodePolicy.sampleSize(bounds.outWidth, bounds.outHeight, ArtworkMaxEdge)
       inPreferredConfig = Bitmap.Config.ARGB_8888
     }
     context.contentResolver.openInputStream(uri)?.use { input ->
@@ -127,6 +120,80 @@ internal object EmbeddedArtworkResolver {
 
   fun decodeArtworkBytes(bytes: ByteArray?): Bitmap? =
     bytes?.takeIf { it.isNotEmpty() }?.let(::decodeBytesSampled)
+
+  fun decodeArtworkUri(
+    context: Context,
+    artworkUri: String?,
+  ): Bitmap? {
+    if (artworkUri.isNullOrBlank()) return null
+    app.infinity.mpvz.presentation.components.RemoteImageLoader.getFromMemory(artworkUri)?.let { return it }
+    val uri = Uri.parse(artworkUri)
+    return runCatching {
+      val decoded =
+        when (uri.scheme?.lowercase()) {
+          null, "" -> decodeFileSampled(artworkUri)
+          "file" -> uri.path?.let(::decodeFileSampled)
+          "content", "android.resource" ->
+            decodeUriSampled(context, uri)
+          "http", "https" -> {
+            val connection = (java.net.URL(artworkUri).openConnection() as java.net.HttpURLConnection).apply {
+              connectTimeout = 8000
+              readTimeout = 8000
+              instanceFollowRedirects = true
+              setRequestProperty("User-Agent", "Mozilla/5.0 (Android) MpvInfinity")
+            }
+            connection.inputStream.use(::decodeStreamSampled)
+          }
+          else -> null
+        }
+      decoded?.also {
+        app.infinity.mpvz.presentation.components.RemoteImageLoader.putInMemory(artworkUri, it)
+      }
+    }.getOrNull()
+  }
+
+  private fun decodeFileBounded(
+    path: String,
+    maxEdge: Int,
+  ): Bitmap? =
+    if (maxEdge == ArtworkMaxEdge) {
+      decodeFileSampled(path)
+    } else {
+      runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
+          inSampleSize = ThumbnailDecodePolicy.sampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
+          inPreferredConfig = Bitmap.Config.ARGB_8888
+        })
+      }.getOrNull()
+    }
+
+  private fun decodeUriBounded(
+    context: Context,
+    uri: Uri,
+    maxEdge: Int,
+  ): Bitmap? =
+    if (maxEdge == ArtworkMaxEdge) {
+      decodeUriSampled(context, uri)
+    } else {
+      runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { input ->
+          BitmapFactory.decodeStream(input, null, bounds)
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+
+        val options = BitmapFactory.Options().apply {
+          inSampleSize = ThumbnailDecodePolicy.sampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
+          inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        context.contentResolver.openInputStream(uri)?.use { input ->
+          BitmapFactory.decodeStream(input, null, options)
+        }
+      }.getOrNull()
+    }
 
   fun decodeTrackArtwork(
     context: Context,
@@ -232,9 +299,9 @@ internal object EmbeddedArtworkResolver {
     maxEdge: Int,
   ): Bitmap? =
     when (uri.scheme?.lowercase()) {
-      null, "" -> uri.path?.let { decodeFileSampled(it, maxEdge) }
-      "file" -> uri.path?.let { decodeFileSampled(it, maxEdge) }
-      "content", "android.resource" -> decodeUriSampled(context, uri, maxEdge)
+      null, "" -> uri.path?.let { decodeFileBounded(it, maxEdge) }
+      "file" -> uri.path?.let { decodeFileBounded(it, maxEdge) }
+      "content", "android.resource" -> decodeUriBounded(context, uri, maxEdge)
       else -> decodeArtworkUri(context, uri.toString())
     }
 
@@ -247,37 +314,6 @@ internal object EmbeddedArtworkResolver {
       source.startsWith("ftp://", ignoreCase = true) ||
       source.startsWith("sftp://", ignoreCase = true) ||
       source.startsWith("smb://", ignoreCase = true)
-  }
-
-  fun decodeArtworkUri(
-    context: Context,
-    artworkUri: String?,
-  ): Bitmap? {
-    if (artworkUri.isNullOrBlank()) return null
-    app.infinity.mpvz.presentation.components.RemoteImageLoader.getFromMemory(artworkUri)?.let { return it }
-    val uri = Uri.parse(artworkUri)
-    return runCatching {
-      val decoded =
-        when (uri.scheme?.lowercase()) {
-          null, "" -> decodeFileSampled(artworkUri)
-          "file" -> uri.path?.let(::decodeFileSampled)
-          "content", "android.resource" ->
-            decodeUriSampled(context, uri)
-          "http", "https" -> {
-            val connection = (java.net.URL(artworkUri).openConnection() as java.net.HttpURLConnection).apply {
-              connectTimeout = 8000
-              readTimeout = 8000
-              instanceFollowRedirects = true
-              setRequestProperty("User-Agent", "Mozilla/5.0 (Android) MpvInfinity")
-            }
-            connection.inputStream.use(::decodeStreamSampled)
-          }
-          else -> null
-        }
-      decoded?.also {
-        app.infinity.mpvz.presentation.components.RemoteImageLoader.putInMemory(artworkUri, it)
-      }
-    }.getOrNull()
   }
 
   fun decodeEmbeddedArtwork(
@@ -328,7 +364,7 @@ internal object EmbeddedArtworkResolver {
       ?.firstNotNullOfOrNull { candidate ->
         candidate
           .takeIf { it.isFile && it.canRead() }
-          ?.let { file -> decodeFileSampled(file.path, maxEdge)?.let { bitmap -> bitmap to file.path } }
+          ?.let { file -> decodeFileBounded(file.path, maxEdge)?.let { bitmap -> bitmap to file.path } }
       }
 
   fun decodeRetrieverArtwork(
