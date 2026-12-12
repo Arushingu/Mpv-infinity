@@ -66,7 +66,6 @@ import androidx.media3.session.MediaController
 import coil3.compose.AsyncImage
 import app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy
 import app.infinity.mpvz.ui.icons.Icon
-import app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy
 import app.infinity.mpvz.ui.icons.Icons
 import app.infinity.mpvz.ui.player.controls.components.MiniAudioVisualizer
 import app.infinity.mpvz.utils.media.MediaInfoOps
