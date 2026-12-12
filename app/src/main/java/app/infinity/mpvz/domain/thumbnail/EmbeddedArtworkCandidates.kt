@@ -13,6 +13,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.util.Size
 import java.io.File
 
 object EmbeddedArtworkCandidates {
@@ -195,6 +196,86 @@ internal object EmbeddedArtworkResolver {
       }.getOrNull()
     }
 
+  fun setRetrieverDataSource(
+    context: Context,
+    retriever: MediaMetadataRetriever,
+    trackPath: String?,
+    trackUri: Uri?,
+  ): Boolean {
+    val usablePath = trackPath?.takeIf { it.isNotBlank() && !MusicArtworkPolicy.isEphemeralFdUri(it) }
+    val usableUri = trackUri?.takeIf { !MusicArtworkPolicy.isEphemeralFdUri(it.toString()) }
+
+    if (usablePath != null) {
+      val file = File(usablePath)
+      if (file.isFile && file.canRead()) {
+        val openedByPath = runCatching {
+          retriever.setDataSource(usablePath)
+          true
+        }.getOrDefault(false)
+        if (openedByPath) return true
+      }
+    }
+
+    if (usableUri != null) {
+      if (usableUri.scheme.equals("content", ignoreCase = true)) {
+        val openedByFd = runCatching {
+          context.contentResolver.openFileDescriptor(usableUri, "r")?.use { pfd ->
+            retriever.setDataSource(pfd.fileDescriptor)
+            true
+          } ?: false
+        }.getOrDefault(false)
+        if (openedByFd) return true
+      }
+      val openedByUri = runCatching {
+        retriever.setDataSource(context, usableUri)
+        true
+      }.getOrDefault(false)
+      if (openedByUri) return true
+    }
+
+    return false
+  }
+
+  fun extractDirectEmbeddedPicture(
+    context: Context,
+    trackPath: String?,
+    trackUri: Uri?,
+  ): ByteArray? {
+    val usablePath = trackPath?.takeIf { it.isNotBlank() && !MusicArtworkPolicy.isEphemeralFdUri(it) }
+    val usableUri = trackUri?.takeIf { !MusicArtworkPolicy.isEphemeralFdUri(it.toString()) }
+
+    if (usablePath != null) {
+      val file = File(usablePath)
+      if (file.isFile && file.canRead()) {
+        runCatching {
+          file.inputStream().buffered().use(AudioEmbeddedArtworkExtractor::extractFromStream)
+        }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
+      }
+    }
+
+    if (usableUri != null && usableUri.scheme.equals("content", ignoreCase = true)) {
+      runCatching {
+        context.contentResolver.openInputStream(usableUri)?.buffered()?.use(AudioEmbeddedArtworkExtractor::extractFromStream)
+      }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
+    }
+
+    return null
+  }
+
+  private fun loadMediaStoreTrackThumbnail(
+    context: Context,
+    trackUri: Uri?,
+    maxEdge: Int,
+  ): Bitmap? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+    val uri = trackUri ?: return null
+    if (!uri.scheme.equals("content", ignoreCase = true)) return null
+    val edge = maxEdge.coerceIn(64, ArtworkMaxEdge)
+    return runCatching {
+      context.contentResolver.loadThumbnail(uri, Size(edge, edge), null)
+    }.getOrNull()
+  }
+
   fun decodeTrackArtwork(
     context: Context,
     trackUri: Uri?,
@@ -203,9 +284,10 @@ internal object EmbeddedArtworkResolver {
     albumTitle: String? = null,
     maxEdge: Int = ArtworkMaxEdge,
   ): Bitmap? {
+    val usableTrackUri = trackUri?.takeIf { !MusicArtworkPolicy.isEphemeralFdUri(it.toString()) }
     val normalizedTrackPath =
-      trackPath?.takeIf { it.isNotBlank() }
-        ?: trackUri?.takeIf { it.scheme.equals("file", ignoreCase = true) }?.path
+      trackPath?.takeIf { it.isNotBlank() && !MusicArtworkPolicy.isEphemeralFdUri(it) }
+        ?: usableTrackUri?.takeIf { it.scheme.equals("file", ignoreCase = true) }?.path
     val fallbackUriText = fallbackAlbumArtUri?.toString()
     val fallbackIsSharedAlbumArt = MusicArtworkPolicy.isSharedMediaStoreAlbumArtUri(fallbackUriText)
 
@@ -216,36 +298,20 @@ internal object EmbeddedArtworkResolver {
     }
 
     val isRemoteTrack =
-      isRemoteTrackSource(normalizedTrackPath) || isRemoteTrackSource(trackUri?.toString())
+      isRemoteTrackSource(normalizedTrackPath) || isRemoteTrackSource(usableTrackUri?.toString())
     var resolvedAlbumTitle = albumTitle
-    if (!isRemoteTrack && (normalizedTrackPath != null || trackUri != null)) {
+    var trackOpened = false
+    if (!isRemoteTrack && (normalizedTrackPath != null || usableTrackUri != null)) {
       val retriever = MediaMetadataRetriever()
       try {
         val dataSourceReady =
-          when {
-            normalizedTrackPath != null && File(normalizedTrackPath).canRead() -> {
-              retriever.setDataSource(normalizedTrackPath)
-              true
-            }
-            trackUri != null && trackUri.scheme.equals("content", ignoreCase = true) -> {
-              val openedByFd =
-                runCatching {
-                  context.contentResolver.openFileDescriptor(trackUri, "r")?.use { pfd ->
-                    retriever.setDataSource(pfd.fileDescriptor)
-                    true
-                  } ?: false
-                }.getOrDefault(false)
-              if (!openedByFd) {
-                retriever.setDataSource(context, trackUri)
-              }
-              true
-            }
-            trackUri != null -> {
-              retriever.setDataSource(context, trackUri)
-              true
-            }
-            else -> false
-          }
+          setRetrieverDataSource(
+            context = context,
+            retriever = retriever,
+            trackPath = normalizedTrackPath,
+            trackUri = usableTrackUri,
+          )
+        trackOpened = dataSourceReady
         if (dataSourceReady) {
           if (resolvedAlbumTitle.isNullOrBlank()) {
             resolvedAlbumTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
@@ -263,6 +329,14 @@ internal object EmbeddedArtworkResolver {
         runCatching { retriever.release() }
       }
 
+      extractDirectEmbeddedPicture(
+        context = context,
+        trackPath = normalizedTrackPath,
+        trackUri = usableTrackUri,
+      )?.let { bytes ->
+        decodeBytesSampled(bytes, maxEdge)?.let { return it }
+      }
+
       MatroskaEmbeddedArtworkExtractor.decode(normalizedTrackPath)?.let { return it }
       val allowFolderSidecar =
         MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
@@ -276,18 +350,21 @@ internal object EmbeddedArtworkResolver {
       )?.first?.let { return it }
     }
 
-    if (fallbackAlbumArtUri != null) {
-      val hasTrackSource = !isRemoteTrack && (normalizedTrackPath != null || trackUri != null)
-      val allowFallback =
-        !fallbackIsSharedAlbumArt ||
-          !hasTrackSource ||
-          MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
-            albumTitle = resolvedAlbumTitle,
-            parentFolderName = MusicArtworkPolicy.parentFolderName(normalizedTrackPath),
-          )
-      if (allowFallback) {
-        decodeLocalOrContentUri(context, fallbackAlbumArtUri, maxEdge)?.let { return it }
-      }
+    val hasTrackSource = !isRemoteTrack && (normalizedTrackPath != null || usableTrackUri != null)
+    val allowSharedFallback =
+      !hasTrackSource ||
+        !trackOpened ||
+        MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
+          albumTitle = resolvedAlbumTitle,
+          parentFolderName = MusicArtworkPolicy.parentFolderName(normalizedTrackPath),
+        )
+
+    if (fallbackAlbumArtUri != null && (!fallbackIsSharedAlbumArt || allowSharedFallback)) {
+      decodeLocalOrContentUri(context, fallbackAlbumArtUri, maxEdge)?.let { return it }
+    }
+
+    if (hasTrackSource && allowSharedFallback) {
+      loadMediaStoreTrackThumbnail(context, usableTrackUri, maxEdge)?.let { return it }
     }
 
     return null
@@ -329,7 +406,7 @@ internal object EmbeddedArtworkResolver {
     embeddedPicture: ByteArray? = null,
     allowFolderSidecar: Boolean = true,
   ): ResolvedArtwork {
-    val pictureBytes = embeddedPicture ?: retriever.embeddedPicture
+    val pictureBytes = embeddedPicture ?: runCatching { retriever.embeddedPicture }.getOrNull()
     pictureBytes
       ?.takeIf { it.isNotEmpty() }
       ?.let(::decodeBytesSampled)
@@ -371,7 +448,7 @@ internal object EmbeddedArtworkResolver {
     retriever: MediaMetadataRetriever,
     embeddedPicture: ByteArray? = null,
   ): Bitmap? {
-    (embeddedPicture ?: retriever.embeddedPicture)
+    (embeddedPicture ?: runCatching { retriever.embeddedPicture }.getOrNull())
       ?.takeIf { it.isNotEmpty() }
       ?.let { bytes -> decodeBytesSampled(bytes) }
       ?.let { return it }

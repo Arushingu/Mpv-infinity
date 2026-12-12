@@ -1674,10 +1674,16 @@ class MediaPlaybackService :
       val loaded =
         withContext(Dispatchers.IO) {
           if (MusicArtworkPolicy.isSharedMediaStoreAlbumArtUri(artworkUri)) {
-            val sourceStr = item.originalUri.ifBlank { item.playableUri }
+            val sourceStr =
+              MusicArtworkPolicy.selectDurableTrackSource(item.originalUri, item.favoritePath, item.playableUri).orEmpty()
             val parsedSource = sourceStr.takeIf { it.isNotBlank() }?.let(Uri::parse)
             val cleanPath =
-              when (parsedSource?.scheme?.lowercase(Locale.ROOT)) {
+              item.favoritePath?.takeIf {
+                it.isNotBlank() &&
+                  !MusicArtworkPolicy.isEphemeralFdUri(it) &&
+                  !MusicArtworkPolicy.isRemoteArtworkUrl(it) &&
+                  !it.startsWith("content://", ignoreCase = true)
+              } ?: when (parsedSource?.scheme?.lowercase(Locale.ROOT)) {
                 null, "" -> sourceStr.takeIf { it.isNotBlank() }
                 "file" -> parsedSource.path ?: sourceStr
                 else -> null

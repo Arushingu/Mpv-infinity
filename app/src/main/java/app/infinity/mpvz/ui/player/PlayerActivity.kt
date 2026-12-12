@@ -11038,11 +11038,21 @@ class PlayerActivity :
                   null
                 }
               explicitArt ?: (if (!audioArtwork) runCatching { PlaybackSession.grabThumbnail(480) }.getOrNull() else null) ?: runCatching {
-                val uriStr = artworkPlayableUri
+                val uriStr =
+                  app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy.selectDurableTrackSource(
+                    durableMediaUri,
+                    currentQueueItem?.favoritePath,
+                    artworkPlayableUri,
+                  )
                 if (!uriStr.isNullOrBlank()) {
                   val parsedUri = Uri.parse(uriStr)
                   val cleanPath =
-                    when (parsedUri.scheme) {
+                    currentQueueItem?.favoritePath?.takeIf {
+                      it.isNotBlank() &&
+                        !app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy.isEphemeralFdUri(it) &&
+                        !app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy.isRemoteArtworkUrl(it) &&
+                        !it.startsWith("content://", ignoreCase = true)
+                    } ?: when (parsedUri.scheme) {
                       null, "file" -> parsedUri.path ?: uriStr
                       "content" -> null
                       // Probing a remote/proxied URL opens a second upstream stream that competes
@@ -11051,36 +11061,38 @@ class PlayerActivity :
                     }
                   val retriever = android.media.MediaMetadataRetriever()
                   try {
-                    if (cleanPath != null) {
-                      retriever.setDataSource(cleanPath)
-                    } else {
-                      val openedByFd =
-                        if (parsedUri.scheme.equals("content", ignoreCase = true)) {
-                          runCatching {
-                            contentResolver.openFileDescriptor(parsedUri, "r")?.use { pfd ->
-                              retriever.setDataSource(pfd.fileDescriptor)
-                              true
-                            } ?: false
-                          }.getOrDefault(false)
-                        } else {
-                          false
-                        }
-                      if (!openedByFd) {
-                        retriever.setDataSource(this@PlayerActivity, parsedUri)
-                      }
-                    }
-                    val retrieverAlbum =
-                      retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                    val allowSharedFallback =
-                      app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
-                        albumTitle = retrieverAlbum,
-                        parentFolderName = app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy.parentFolderName(cleanPath),
+                    val dataSourceReady =
+                      app.infinity.mpvz.domain.thumbnail.EmbeddedArtworkResolver.setRetrieverDataSource(
+                        context = this@PlayerActivity,
+                        retriever = retriever,
+                        trackPath = cleanPath,
+                        trackUri = parsedUri,
                       )
+                    val retrieverAlbum =
+                      if (dataSourceReady) {
+                        retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                      } else {
+                        null
+                      }
+                    val allowSharedFallback =
+                      !dataSourceReady ||
+                        app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
+                          albumTitle = retrieverAlbum,
+                          parentFolderName = app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy.parentFolderName(cleanPath),
+                        )
+                    val embeddedPicture =
+                      (if (dataSourceReady) retriever.embeddedPicture else null)?.takeIf { it.isNotEmpty() }
+                        ?: app.infinity.mpvz.domain.thumbnail.EmbeddedArtworkResolver.extractDirectEmbeddedPicture(
+                          context = this@PlayerActivity,
+                          trackPath = cleanPath,
+                          trackUri = parsedUri,
+                        )
                     val art =
                       app.infinity.mpvz.domain.thumbnail.EmbeddedArtworkResolver.decodeEmbeddedArtwork(
                         videoPath = cleanPath,
                         retriever = retriever,
-                        allowFolderSidecar = allowSharedFallback,
+                        embeddedPicture = embeddedPicture,
+                        allowFolderSidecar = allowSharedFallback && dataSourceReady,
                       )
                     art ?: if (sharedAlbumArt && allowSharedFallback) {
                       app.infinity.mpvz.domain.thumbnail.EmbeddedArtworkResolver.decodeArtworkUri(

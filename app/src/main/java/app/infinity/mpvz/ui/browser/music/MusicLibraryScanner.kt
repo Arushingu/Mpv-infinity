@@ -321,13 +321,23 @@ object MusicLibraryScanner {
     val embeddedBytes = runCatching {
       val retriever = MediaMetadataRetriever()
       try {
-        if (path.isNotBlank() && File(path).canRead()) retriever.setDataSource(path)
-        else retriever.setDataSource(context, contentUri)
-        retriever.embeddedPicture
+        val opened =
+          app.infinity.mpvz.domain.thumbnail.EmbeddedArtworkResolver.setRetrieverDataSource(
+            context = context,
+            retriever = retriever,
+            trackPath = path,
+            trackUri = contentUri,
+          )
+        if (opened) retriever.embeddedPicture else null
       } finally {
         runCatching { retriever.release() }
       }
     }.getOrNull()?.takeIf { it.isNotEmpty() }
+      ?: app.infinity.mpvz.domain.thumbnail.EmbeddedArtworkResolver.extractDirectEmbeddedPicture(
+        context = context,
+        trackPath = path,
+        trackUri = contentUri,
+      )
     if (embeddedBytes != null) saveArtwork(context, embeddedBytes, "embedded:$path")?.let { return it }
 
     val allowSharedFallback =
@@ -385,7 +395,9 @@ object MusicLibraryScanner {
             artist = firstSong.artist,
             songCount = albumSongs.size,
             year = albumSongs.maxOfOrNull { it.year } ?: 0,
-            albumArtUri = firstSong.albumArtUri
+            albumArtUri = firstSong.albumArtUri,
+            coverTrackUri = firstSong.uri,
+            coverTrackPath = firstSong.path,
           )
         }
         .sortedBy { it.title.lowercase() }

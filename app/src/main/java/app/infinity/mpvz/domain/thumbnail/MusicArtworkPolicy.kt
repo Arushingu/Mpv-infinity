@@ -52,6 +52,24 @@ object MusicArtworkPolicy {
     return lower.contains("/audio/albumart/") || lower.endsWith("/audio/albumart")
   }
 
+  fun isEphemeralFdUri(source: String?): Boolean {
+    val raw = source?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val lower = raw.lowercase(Locale.ROOT)
+    return lower.startsWith("fd://") || lower.startsWith("fdclose://")
+  }
+
+  fun selectDurableTrackSource(vararg candidates: String?): String? =
+    candidates
+      .asSequence()
+      .mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }
+      .firstOrNull { !isEphemeralFdUri(it) }
+
+  fun isRemoteArtworkUrl(artworkUri: String?): Boolean {
+    val raw = artworkUri?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val lower = raw.lowercase(Locale.ROOT)
+    return lower.startsWith("http://") || lower.startsWith("https://")
+  }
+
   fun shouldPrioritizeEmbeddedArtwork(
     artworkUri: String?,
     hasTrackSource: Boolean,

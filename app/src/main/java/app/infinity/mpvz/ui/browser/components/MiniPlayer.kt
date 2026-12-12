@@ -431,12 +431,16 @@ private fun MiniPlayerContent(
   }
 
   val coverArtPath =
-    currentItem?.originalUri?.takeIf { it.isNotBlank() }
-      ?: currentItem?.playableUri?.takeIf { it.isNotBlank() }
+    MusicArtworkPolicy.selectDurableTrackSource(
+      currentItem?.originalUri,
+      currentItem?.favoritePath,
+      currentItem?.playableUri,
+    )
   val coverArt =
     rememberMiniPlayerCoverArt(
       pathOrUri = if (isAudioOnlyItem) coverArtPath else null,
       artworkUri = if (isAudioOnlyItem) currentItem?.artworkUri else null,
+      fallbackTrackPath = if (isAudioOnlyItem) currentItem?.favoritePath else null,
     )
 
   val musicSheet = LocalBrowserMusicSheet.current
@@ -1015,11 +1019,12 @@ private data class MiniPlayerArtwork(
 private fun rememberMiniPlayerCoverArt(
   pathOrUri: String?,
   artworkUri: String?,
+  fallbackTrackPath: String? = null,
 ): MiniPlayerArtwork? {
   val context = LocalContext.current
   val httpClient = koinInject<OkHttpClient>()
   var artwork by remember { mutableStateOf<MiniPlayerArtwork?>(null) }
-  LaunchedEffect(pathOrUri, artworkUri) {
+  LaunchedEffect(pathOrUri, artworkUri, fallbackTrackPath) {
     if (pathOrUri.isNullOrBlank()) {
       artwork = null
       return@LaunchedEffect
@@ -1027,13 +1032,27 @@ private fun rememberMiniPlayerCoverArt(
     artwork = null
     withContext(Dispatchers.IO) {
       val loaded = runCatching {
-        val isNetworkStream =
-          pathOrUri.startsWith("http://", ignoreCase = true) ||
-            pathOrUri.startsWith("https://", ignoreCase = true)
+        val durableSource = MusicArtworkPolicy.selectDurableTrackSource(pathOrUri, fallbackTrackPath)
+        val isNetworkStream = MusicArtworkPolicy.isRemoteArtworkUrl(durableSource ?: pathOrUri)
+        val parsedTrackUri =
+          durableSource?.takeIf { !isNetworkStream }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val cleanPath =
+          fallbackTrackPath?.takeIf {
+            it.isNotBlank() &&
+              !MusicArtworkPolicy.isEphemeralFdUri(it) &&
+              !MusicArtworkPolicy.isRemoteArtworkUrl(it) &&
+              !it.startsWith("content://", ignoreCase = true)
+          } ?: when {
+            durableSource == null || isNetworkStream -> null
+            durableSource.startsWith("file://", ignoreCase = true) -> Uri.parse(durableSource).path
+            durableSource.startsWith("content://", ignoreCase = true) -> null
+            else -> durableSource
+          }
+        val hasTrackSource = !isNetworkStream && (!cleanPath.isNullOrBlank() || parsedTrackUri != null)
         val preferEmbeddedFirst =
           MusicArtworkPolicy.shouldPrioritizeEmbeddedArtwork(
             artworkUri = artworkUri,
-            hasTrackSource = !isNetworkStream,
+            hasTrackSource = hasTrackSource,
           )
         val explicitArtworkBytes =
           if (!preferEmbeddedFirst) {
@@ -1051,51 +1070,41 @@ private fun rememberMiniPlayerCoverArt(
             null
           }
         val explicitArtworkSelected = explicitArtwork != null || EmbeddedMotionArtwork.animatedBytes(explicitArtworkBytes) != null
-        val cleanPath =
-          when {
-            pathOrUri.startsWith("file://", ignoreCase = true) -> Uri.parse(pathOrUri).path
-            pathOrUri.startsWith("content://", ignoreCase = true) -> null
-            isNetworkStream -> null
-            else -> pathOrUri
-          }
-        var allowSharedFallback = false
+        var allowSharedFallback = !hasTrackSource
+        var dataSourceReady = false
         val embeddedArtwork =
-          if (!isNetworkStream) {
+          if (hasTrackSource) {
             runCatching {
               val retriever = MediaMetadataRetriever()
               try {
-                if (cleanPath != null && java.io.File(cleanPath).canRead()) {
-                  retriever.setDataSource(cleanPath)
-                } else {
-                  val uri = Uri.parse(pathOrUri)
-                  val openedByFd =
-                    if (uri.scheme.equals("content", ignoreCase = true)) {
-                      runCatching {
-                        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                          retriever.setDataSource(pfd.fileDescriptor)
-                          true
-                        } ?: false
-                      }.getOrDefault(false)
-                    } else {
-                      false
-                    }
-                  if (!openedByFd) {
-                    retriever.setDataSource(context, uri)
-                  }
-                }
-                val retrieverAlbum = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                allowSharedFallback =
-                  MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
-                    albumTitle = retrieverAlbum,
-                    parentFolderName = MusicArtworkPolicy.parentFolderName(cleanPath),
+                dataSourceReady =
+                  EmbeddedArtworkResolver.setRetrieverDataSource(
+                    context = context,
+                    retriever = retriever,
+                    trackPath = cleanPath,
+                    trackUri = parsedTrackUri,
                   )
-                val pictureBytes = retriever.embeddedPicture
+                val retrieverAlbum =
+                  if (dataSourceReady) retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM) else null
+                allowSharedFallback =
+                  !dataSourceReady ||
+                    MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
+                      albumTitle = retrieverAlbum,
+                      parentFolderName = MusicArtworkPolicy.parentFolderName(cleanPath),
+                    )
+                val pictureBytes =
+                  (if (dataSourceReady) retriever.embeddedPicture else null)?.takeIf { it.isNotEmpty() }
+                    ?: EmbeddedArtworkResolver.extractDirectEmbeddedPicture(
+                      context = context,
+                      trackPath = cleanPath,
+                      trackUri = parsedTrackUri,
+                    )
                 val resolvedArtwork =
                   EmbeddedArtworkResolver.resolveEmbeddedArtwork(
                     videoPath = cleanPath,
                     retriever = retriever,
                     embeddedPicture = pictureBytes,
-                    allowFolderSidecar = allowSharedFallback,
+                    allowFolderSidecar = allowSharedFallback && dataSourceReady,
                   )
                 MiniPlayerArtwork(
                   bitmap = resolvedArtwork.bitmap,
@@ -1116,6 +1125,12 @@ private fun rememberMiniPlayerCoverArt(
         val sharedAlbumArtFallback =
           if (preferEmbeddedFirst && embeddedArtwork?.bitmap == null && allowSharedFallback) {
             EmbeddedArtworkResolver.decodeArtworkUri(context, artworkUri)
+              ?: EmbeddedArtworkResolver.decodeTrackArtwork(
+                context = context,
+                trackUri = parsedTrackUri,
+                trackPath = cleanPath,
+                fallbackAlbumArtUri = artworkUri?.let { runCatching { Uri.parse(it) }.getOrNull() },
+              )
           } else {
             null
           }

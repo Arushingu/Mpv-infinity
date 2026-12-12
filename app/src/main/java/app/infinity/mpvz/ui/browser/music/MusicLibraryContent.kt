@@ -1349,6 +1349,10 @@ private object LocalAlbumArtCache {
 
   fun peek(key: String): LocalAlbumArtCacheEntry? = synchronized(cache) { cache.get(key) }
 
+  fun clear() {
+    synchronized(cache) { cache.evictAll() }
+  }
+
   suspend fun load(
     context: android.content.Context,
     key: String,
@@ -1378,6 +1382,10 @@ private object LocalAlbumArtCache {
       image
     }
   }
+}
+
+internal fun clearLocalAlbumArtCache() {
+  LocalAlbumArtCache.clear()
 }
 
 @Composable
@@ -1821,7 +1829,10 @@ private fun AlbumGridCard(
         LocalAlbumArtImage(
           uri = album.albumArtUri,
           contentDescription = null,
-          modifier = Modifier.fillMaxSize()
+          modifier = Modifier.fillMaxSize(),
+          trackUri = album.coverTrackUri,
+          trackPath = album.coverTrackPath,
+          albumTitle = album.title,
         )
         if (isSelected) {
           Box(
@@ -1911,7 +1922,10 @@ private fun AlbumListCard(
         LocalAlbumArtImage(
           uri = album.albumArtUri,
           contentDescription = null,
-          modifier = Modifier.fillMaxSize()
+          modifier = Modifier.fillMaxSize(),
+          trackUri = album.coverTrackUri,
+          trackPath = album.coverTrackPath,
+          albumTitle = album.title,
         )
         if (isSelected) {
           Box(

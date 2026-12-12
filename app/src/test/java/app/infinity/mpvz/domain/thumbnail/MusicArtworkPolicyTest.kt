@@ -106,6 +106,44 @@ class MusicArtworkPolicyTest {
   }
 
   @Test
+  fun filtersEphemeralFdUrisWhenSelectingDurableTrackSource() {
+    assertTrue(MusicArtworkPolicy.isEphemeralFdUri("fd://42"))
+    assertTrue(MusicArtworkPolicy.isEphemeralFdUri("fdclose://147"))
+    assertTrue(MusicArtworkPolicy.isEphemeralFdUri("FDCLOSE://9"))
+    assertFalse(MusicArtworkPolicy.isEphemeralFdUri("content://media/external/audio/media/42"))
+    assertFalse(MusicArtworkPolicy.isEphemeralFdUri("/storage/emulated/0/Music/song.flac"))
+    assertFalse(MusicArtworkPolicy.isEphemeralFdUri(null))
+
+    assertEquals(
+      "content://media/external/audio/media/42",
+      MusicArtworkPolicy.selectDurableTrackSource(
+        "fdclose://147",
+        "content://media/external/audio/media/42",
+        "/storage/emulated/0/Music/song.flac",
+      ),
+    )
+    assertEquals(
+      "/storage/emulated/0/Music/song.flac",
+      MusicArtworkPolicy.selectDurableTrackSource(
+        null,
+        "  ",
+        "fd://12",
+        "/storage/emulated/0/Music/song.flac",
+      ),
+    )
+    assertNull(MusicArtworkPolicy.selectDurableTrackSource("fd://1", "fdclose://2"))
+  }
+
+  @Test
+  fun distinguishesRemoteArtworkUrlsFromLocalContentUris() {
+    assertTrue(MusicArtworkPolicy.isRemoteArtworkUrl("https://example.org/cover.jpg"))
+    assertTrue(MusicArtworkPolicy.isRemoteArtworkUrl("HTTP://example.org/cover.png"))
+    assertFalse(MusicArtworkPolicy.isRemoteArtworkUrl("content://media/external/audio/albumart/42"))
+    assertFalse(MusicArtworkPolicy.isRemoteArtworkUrl("file:///storage/emulated/0/cover.jpg"))
+    assertFalse(MusicArtworkPolicy.isRemoteArtworkUrl(null))
+  }
+
+  @Test
   fun musicArtworkConsumersPrioritizePerTrackEmbeddedArtOverSharedAlbumArt() {
     val audioControls = read("app/src/main/java/app/infinity/mpvz/ui/player/controls/AudioPlayerControls.kt")
     val miniPlayer = read("app/src/main/java/app/infinity/mpvz/ui/browser/components/MiniPlayer.kt")
@@ -116,12 +154,17 @@ class MusicArtworkPolicyTest {
     val activity = read("app/src/main/java/app/infinity/mpvz/ui/player/PlayerActivity.kt")
 
     assertTrue(audioControls.contains("MusicArtworkPolicy.shouldPrioritizeEmbeddedArtwork("))
+    assertTrue(audioControls.contains("MusicArtworkPolicy.selectDurableTrackSource("))
+    assertTrue(audioControls.contains("MusicArtworkPolicy.isRemoteArtworkUrl(currentArtworkUri)"))
     assertTrue(miniPlayer.contains("MusicArtworkPolicy.shouldPrioritizeEmbeddedArtwork("))
+    assertTrue(miniPlayer.contains("MusicArtworkPolicy.selectDurableTrackSource("))
     assertTrue(musicLibrary.contains("EmbeddedArtworkResolver.decodeTrackArtwork("))
     assertTrue(musicPlayer.contains("MusicArtworkPolicy.shouldPrioritizeEmbeddedArtwork("))
     assertTrue(scanner.contains("MusicArtworkPolicy.isSharedMediaStoreAlbumArtUri("))
     assertTrue(service.contains("MusicArtworkPolicy.isSharedMediaStoreAlbumArtUri(artworkUri)"))
+    assertTrue(service.contains("MusicArtworkPolicy.selectDurableTrackSource("))
     assertTrue(activity.contains("MusicArtworkPolicy.isSharedMediaStoreAlbumArtUri(itemArtworkUri)"))
+    assertTrue(activity.contains("MusicArtworkPolicy.selectDurableTrackSource("))
   }
 
   private fun read(relativePath: String): String {

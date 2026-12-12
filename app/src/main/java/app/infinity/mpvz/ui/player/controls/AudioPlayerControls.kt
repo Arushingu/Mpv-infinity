@@ -297,6 +297,7 @@ private object AudioPresentationMetadataCache {
     httpClient: OkHttpClient,
     pathOrUri: String,
     artworkUri: String?,
+    fallbackTrackPath: String? = null,
   ): AudioPresentationMetadata =
     withContext(Dispatchers.IO) {
       val key = cacheKey(pathOrUri, artworkUri)
@@ -305,20 +306,34 @@ private object AudioPresentationMetadataCache {
       loadMutex.withLock {
         synchronized(cache) { cache.get(key) }?.let { return@withLock it }
 
+        val durableSource = MusicArtworkPolicy.selectDurableTrackSource(pathOrUri, fallbackTrackPath)
+        val parsedTrackUri =
+          durableSource?.takeIf { !MusicArtworkPolicy.isRemoteArtworkUrl(it) }?.let {
+            runCatching { Uri.parse(it) }.getOrNull()
+          }
         val cleanPath =
-          when {
-            pathOrUri.startsWith("file://") -> Uri.parse(pathOrUri).path ?: pathOrUri.removePrefix("file://")
-            pathOrUri.startsWith("content://") -> {
-              val uri = Uri.parse(pathOrUri)
+          fallbackTrackPath?.takeIf {
+            it.isNotBlank() &&
+              !MusicArtworkPolicy.isEphemeralFdUri(it) &&
+              !MusicArtworkPolicy.isRemoteArtworkUrl(it) &&
+              !it.startsWith("content://", ignoreCase = true)
+          } ?: when {
+            durableSource == null -> null
+            durableSource.startsWith("file://", ignoreCase = true) ->
+              Uri.parse(durableSource).path ?: durableSource.removePrefix("file://")
+            durableSource.startsWith("content://", ignoreCase = true) -> {
+              val uri = Uri.parse(durableSource)
               uri.resolveUri(context, allowFdFallback = false)
             }
-            else -> pathOrUri
+            MusicArtworkPolicy.isRemoteArtworkUrl(durableSource) -> null
+            else -> durableSource
           }
-        val isNetworkStream = pathOrUri.startsWith("http://", ignoreCase = true) || pathOrUri.startsWith("https://", ignoreCase = true)
+        val isNetworkStream = MusicArtworkPolicy.isRemoteArtworkUrl(durableSource ?: pathOrUri)
+        val hasTrackSource = !isNetworkStream && (!cleanPath.isNullOrBlank() || parsedTrackUri != null)
         val preferEmbeddedFirst =
           MusicArtworkPolicy.shouldPrioritizeEmbeddedArtwork(
             artworkUri = artworkUri,
-            hasTrackSource = !isNetworkStream,
+            hasTrackSource = hasTrackSource,
           )
         val explicitArtworkBytes =
           if (!preferEmbeddedFirst) {
@@ -336,54 +351,76 @@ private object AudioPresentationMetadataCache {
             null
           }
         val explicitArtworkSelected = explicitArtwork != null || EmbeddedMotionArtwork.animatedBytes(explicitArtworkBytes) != null
-        val retriever = if (!isNetworkStream) MediaMetadataRetriever() else null
+        val retriever = if (hasTrackSource) MediaMetadataRetriever() else null
+        var dataSourceReady = false
+        var allowSharedFallback = !hasTrackSource
         val loaded =
           try {
             if (retriever != null) {
-              if (cleanPath != null && java.io.File(cleanPath).canRead()) {
-                retriever.setDataSource(cleanPath)
-              } else if (pathOrUri.startsWith("content://")) {
-                val uri = Uri.parse(pathOrUri)
-                try {
-                  context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                    retriever.setDataSource(pfd.fileDescriptor)
-                  }
-                } catch (_: Exception) {
-                  retriever.setDataSource(context, uri)
-                }
-              } else {
-                retriever.setDataSource(context, Uri.parse(pathOrUri))
-              }
+              dataSourceReady =
+                EmbeddedArtworkResolver.setRetrieverDataSource(
+                  context = context,
+                  retriever = retriever,
+                  trackPath = cleanPath,
+                  trackUri = parsedTrackUri,
+                )
             }
 
-            val retrieverAlbum = retriever?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-            val allowSharedFallback =
-              MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
-                albumTitle = retrieverAlbum,
-                parentFolderName = MusicArtworkPolicy.parentFolderName(cleanPath ?: pathOrUri),
-              )
-            val pictureBytes = retriever?.embeddedPicture
-            val embeddedArtwork = retriever?.let {
-              EmbeddedArtworkResolver.resolveEmbeddedArtwork(
-                videoPath = cleanPath ?: pathOrUri,
-                retriever = it,
-                embeddedPicture = pictureBytes,
-                allowFolderSidecar = allowSharedFallback,
-              )
-            }
+            val retrieverAlbum =
+              if (dataSourceReady) retriever?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM) else null
+            allowSharedFallback =
+              !hasTrackSource ||
+                !dataSourceReady ||
+                MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
+                  albumTitle = retrieverAlbum,
+                  parentFolderName = MusicArtworkPolicy.parentFolderName(cleanPath ?: durableSource),
+                )
+            val pictureBytes =
+              (if (dataSourceReady) retriever?.embeddedPicture else null)?.takeIf { it.isNotEmpty() }
+                ?: if (hasTrackSource) {
+                  EmbeddedArtworkResolver.extractDirectEmbeddedPicture(
+                    context = context,
+                    trackPath = cleanPath,
+                    trackUri = parsedTrackUri,
+                  )
+                } else {
+                  null
+                }
+            val embeddedArtwork =
+              if (retriever != null && (dataSourceReady || pictureBytes != null || !cleanPath.isNullOrBlank())) {
+                EmbeddedArtworkResolver.resolveEmbeddedArtwork(
+                  videoPath = cleanPath ?: durableSource,
+                  retriever = retriever,
+                  embeddedPicture = pictureBytes,
+                  allowFolderSidecar = allowSharedFallback && dataSourceReady,
+                )
+              } else {
+                null
+              }
             val sharedAlbumArtFallback =
               if (preferEmbeddedFirst && embeddedArtwork?.bitmap == null && allowSharedFallback) {
                 EmbeddedArtworkResolver.decodeArtworkUri(context, artworkUri)
+                  ?: EmbeddedArtworkResolver.decodeTrackArtwork(
+                    context = context,
+                    trackUri = parsedTrackUri,
+                    trackPath = cleanPath,
+                    fallbackAlbumArtUri = artworkUri?.let { runCatching { Uri.parse(it) }.getOrNull() },
+                    albumTitle = retrieverAlbum,
+                  )
               } else {
                 null
               }
             AudioPresentationMetadata(
               artwork = explicitArtwork ?: embeddedArtwork?.bitmap ?: sharedAlbumArtFallback,
-              artist = retriever?.let {
-                it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                  ?: it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
-                  ?: it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_AUTHOR)
-                  ?: it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COMPOSER)
+              artist = if (dataSourceReady) {
+                retriever?.let {
+                  it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                    ?: it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
+                    ?: it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_AUTHOR)
+                    ?: it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COMPOSER)
+                }
+              } else {
+                null
               },
               motionArtwork = EmbeddedMotionArtwork.selectedAnimatedBytes(
                 explicitArtworkSelected = explicitArtworkSelected,
@@ -393,10 +430,26 @@ private object AudioPresentationMetadataCache {
               ),
             )
           } catch (_: Exception) {
+            val directBytes =
+              if (hasTrackSource) {
+                EmbeddedArtworkResolver.extractDirectEmbeddedPicture(
+                  context = context,
+                  trackPath = cleanPath,
+                  trackUri = parsedTrackUri,
+                )
+              } else {
+                null
+              }
             val fallbackArtwork =
               explicitArtwork
+                ?: directBytes?.let(EmbeddedArtworkResolver::decodeArtworkBytes)
                 ?: if (cleanPath != null && !isNetworkStream) {
                   EmbeddedArtworkResolver.decodeSidecar(cleanPath, allowFolderSidecar = false)
+                } else {
+                  null
+                }
+                ?: if (preferEmbeddedFirst && allowSharedFallback) {
+                  EmbeddedArtworkResolver.decodeArtworkUri(context, artworkUri)
                 } else {
                   null
                 }
@@ -406,7 +459,7 @@ private object AudioPresentationMetadataCache {
               motionArtwork = EmbeddedMotionArtwork.selectedAnimatedBytes(
                 explicitArtworkSelected = explicitArtworkSelected,
                 explicitArtworkBytes = explicitArtworkBytes,
-                embeddedPictureBytes = null,
+                embeddedPictureBytes = directBytes,
                 sidecarPath = null,
               ),
             )
@@ -414,7 +467,9 @@ private object AudioPresentationMetadataCache {
             runCatching { retriever?.release() }
           }
 
-        synchronized(cache) { cache.put(key, loaded) }
+        if (loaded.artwork != null || loaded.artist != null || loaded.motionArtwork != null || dataSourceReady) {
+          synchronized(cache) { cache.put(key, loaded) }
+        }
         loaded
       }
     }
@@ -424,18 +479,25 @@ private object AudioPresentationMetadataCache {
 private fun rememberAudioPresentationMetadata(
   pathOrUri: String?,
   artworkUri: String? = null,
+  fallbackTrackPath: String? = null,
 ): AudioPresentationMetadata? {
   val context = LocalContext.current
   val httpClient = koinInject<OkHttpClient>()
-  var metadata by remember(pathOrUri, artworkUri) {
+  var metadata by remember(pathOrUri, artworkUri, fallbackTrackPath) {
     mutableStateOf(AudioPresentationMetadataCache.peek(pathOrUri, artworkUri))
   }
-  LaunchedEffect(pathOrUri, artworkUri) {
+  LaunchedEffect(pathOrUri, artworkUri, fallbackTrackPath) {
     metadata =
       if (pathOrUri.isNullOrBlank()) {
         null
       } else {
-        AudioPresentationMetadataCache.resolve(context, httpClient, pathOrUri, artworkUri)
+        AudioPresentationMetadataCache.resolve(
+          context = context,
+          httpClient = httpClient,
+          pathOrUri = pathOrUri,
+          artworkUri = artworkUri,
+          fallbackTrackPath = fallbackTrackPath,
+        )
       }
   }
   return metadata
@@ -1032,7 +1094,7 @@ fun AudioPlayerControls(
   val rawStreamArtworkAlt by PlaybackSession.propString["metadata/by-key/artwork"].collectAsState()
   val streamPicture by PlaybackSession.propString["metadata/by-key/METADATA_BLOCK_PICTURE"].collectAsState()
   val streamPictureAlt by PlaybackSession.propString["metadata/by-key/metadata_block_picture"].collectAsState()
-  val encodedPicture = if (isRadio) streamPicture?.takeIf { it.isNotBlank() } ?: streamPictureAlt else null
+  val encodedPicture = streamPicture?.takeIf { it.isNotBlank() } ?: streamPictureAlt?.takeIf { it.isNotBlank() }
   val decodedStreamCover by produceState<Pair<String, Bitmap>?>(null, encodedPicture) {
     value = null
     if (!encodedPicture.isNullOrBlank()) {
@@ -1060,12 +1122,21 @@ fun AudioPlayerControls(
   )
 
   val currentArtworkUri = if (isRadio) radioPresentation.artworkUri else sourceArtworkUri
+  val durableAudioSource =
+    MusicArtworkPolicy.selectDurableTrackSource(
+      currentMediaSource?.takeIf { isAudiobook },
+      currentItem?.originalUri,
+      currentItem?.favoritePath,
+      mediaPath,
+      currentMediaSource,
+    )
   val currentAudioPresentation =
     rememberAudioPresentationMetadata(
-      pathOrUri = currentMediaSource?.takeIf { isAudiobook } ?: mediaPath?.takeIf { it.isNotBlank() } ?: currentMediaSource,
+      pathOrUri = durableAudioSource,
       artworkUri = currentArtworkUri,
+      fallbackTrackPath = currentItem?.favoritePath,
     )
-  val albumArtBitmap = streamCover.takeIf { isRadio } ?: currentAudioPresentation?.artwork
+  val albumArtBitmap = streamCover.takeIf { isRadio } ?: currentAudioPresentation?.artwork ?: streamCover
 
   fun cleanSongTitle(
     title: String,
@@ -1194,7 +1265,7 @@ fun AudioPlayerControls(
   ) {
     val artwork = albumArtBitmap
     val paletteKey = AudioPalettePolicy.cacheIdentity(
-      pathOrUri = currentMediaSource?.takeIf { isAudiobook } ?: mediaPath?.takeIf { it.isNotBlank() } ?: currentMediaSource,
+      pathOrUri = durableAudioSource,
       artworkUri = currentArtworkUri,
     )
     value =
@@ -1466,7 +1537,7 @@ fun AudioPlayerControls(
       !showVisualizer &&
       !showInPlaceLyrics &&
       !isStandbyActive &&
-      (albumArtBitmap != null || currentArtworkUri?.isNotBlank() == true || currentAudioPresentation?.motionArtwork != null)
+      (albumArtBitmap != null || MusicArtworkPolicy.isRemoteArtworkUrl(currentArtworkUri) || currentAudioPresentation?.motionArtwork != null)
   val immersiveHeaderContentColor = Color.White
   val standbyVisualizerBoundary = isStandbyActive && isPortrait && showVisualizer
   val visualizerUsesFullTopAndSides = edgeToEdgeVisualizer || standbyVisualizerBoundary
