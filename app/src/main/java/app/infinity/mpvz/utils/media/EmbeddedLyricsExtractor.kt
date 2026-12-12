@@ -26,6 +26,14 @@ internal fun isRemoteHttpMediaPath(mediaPath: String): Boolean {
   return scheme.equals("http", ignoreCase = true) || scheme.equals("https", ignoreCase = true)
 }
 
+internal fun isEphemeralFdMediaPath(mediaPath: String): Boolean {
+  val schemeSeparator = mediaPath.indexOf(':')
+  if (schemeSeparator <= 0) return false
+
+  val scheme = mediaPath.substring(0, schemeSeparator)
+  return scheme.equals("fd", ignoreCase = true) || scheme.equals("fdclose", ignoreCase = true)
+}
+
 object EmbeddedLyricsExtractor {
   private const val TAG = "EmbeddedLyricsExtractor"
 
@@ -52,9 +60,10 @@ object EmbeddedLyricsExtractor {
       }
     }
 
-    // MPV metadata has already been checked. Avoid opening remote media again during playback.
-    if (isRemoteHttpMediaPath(mediaPath)) {
-      Log.d(TAG, "Skipping embedded file probing for remote media")
+    // MPV metadata has already been checked. Avoid opening remote media or single-use
+    // libmpv fd/fdclose descriptors with File/MediaMetadataRetriever during playback.
+    if (isRemoteHttpMediaPath(mediaPath) || isEphemeralFdMediaPath(mediaPath)) {
+      Log.d(TAG, "Skipping embedded file probing for non-file media source")
       return@withContext null
     }
 
