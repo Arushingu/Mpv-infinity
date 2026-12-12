@@ -5230,11 +5230,11 @@ class PlayerViewModel(
    */
   fun seekPreviewTo(position: Float) {
     cancelFrameSeek()
-    val attachedHost = hostOrNull
-    if (attachedHost?.isNativeEngineActive() == true) {
+    val host = hostOrNull
+    if (host?.isNativeEngineActive() == true) {
       // Like MPV, live preview does not change play/pause intent. Both engines
       // conflate pointer events into keyframe seeks at the shared preview cadence.
-      attachedHost.nativeSeekPreviewTo((position.coerceAtLeast(0f).toDouble() * 1000.0).toLong())
+      host.nativeSeekPreviewTo((position.coerceAtLeast(0f).toDouble() * 1000.0).toLong())
       return
     }
     synchronized(seekPreviewLock) {
@@ -5274,8 +5274,8 @@ class PlayerViewModel(
   /** Discard a trailing preview on cancellation without changing play/pause intent. */
   fun cancelSeekPreviewInteraction() {
     cancelSeekPreview()
-    val attachedHost = hostOrNull
-    if (attachedHost?.isNativeEngineActive() == true) attachedHost.nativeCancelSeekPreview()
+    val host = hostOrNull
+    if (host?.isNativeEngineActive() == true) host.nativeCancelSeekPreview()
   }
 
   fun finishSeekPreview(position: Float) {
