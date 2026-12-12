@@ -110,6 +110,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.infinity.mpvz.R
 import app.infinity.mpvz.domain.thumbnail.EmbeddedArtworkResolver
+import app.infinity.mpvz.domain.thumbnail.MusicArtworkPolicy
 import app.infinity.mpvz.preferences.AppearancePreferences
 import app.infinity.mpvz.preferences.PlayerPreferences
 import app.infinity.mpvz.preferences.preference.collectAsState
@@ -1026,45 +1027,100 @@ private fun rememberMiniPlayerCoverArt(
     artwork = null
     withContext(Dispatchers.IO) {
       val loaded = runCatching {
-        val explicitArtworkBytes = artworkUri?.let {
-          RemoteImageLoader.loadEncodedBytes(context, httpClient, it, EmbeddedMotionArtwork.MaxEncodedBytes)
-        }
-        val explicitArtwork = explicitArtworkBytes?.let(EmbeddedArtworkResolver::decodeArtworkBytes)
-          ?: EmbeddedArtworkResolver.decodeArtworkUri(context, artworkUri)
+        val isNetworkStream =
+          pathOrUri.startsWith("http://", ignoreCase = true) ||
+            pathOrUri.startsWith("https://", ignoreCase = true)
+        val preferEmbeddedFirst =
+          MusicArtworkPolicy.shouldPrioritizeEmbeddedArtwork(
+            artworkUri = artworkUri,
+            hasTrackSource = !isNetworkStream,
+          )
+        val explicitArtworkBytes =
+          if (!preferEmbeddedFirst) {
+            artworkUri?.let {
+              RemoteImageLoader.loadEncodedBytes(context, httpClient, it, EmbeddedMotionArtwork.MaxEncodedBytes)
+            }
+          } else {
+            null
+          }
+        val explicitArtwork =
+          if (!preferEmbeddedFirst) {
+            explicitArtworkBytes?.let(EmbeddedArtworkResolver::decodeArtworkBytes)
+              ?: EmbeddedArtworkResolver.decodeArtworkUri(context, artworkUri)
+          } else {
+            null
+          }
         val explicitArtworkSelected = explicitArtwork != null || EmbeddedMotionArtwork.animatedBytes(explicitArtworkBytes) != null
         val cleanPath =
           when {
             pathOrUri.startsWith("file://", ignoreCase = true) -> Uri.parse(pathOrUri).path
             pathOrUri.startsWith("content://", ignoreCase = true) -> null
+            isNetworkStream -> null
             else -> pathOrUri
           }
+        var allowSharedFallback = false
         val embeddedArtwork =
-          runCatching {
-            val retriever = MediaMetadataRetriever()
-            try {
-              if (cleanPath != null) {
-                retriever.setDataSource(cleanPath)
-              } else {
-                retriever.setDataSource(context, Uri.parse(pathOrUri))
+          if (!isNetworkStream) {
+            runCatching {
+              val retriever = MediaMetadataRetriever()
+              try {
+                if (cleanPath != null && java.io.File(cleanPath).canRead()) {
+                  retriever.setDataSource(cleanPath)
+                } else {
+                  val uri = Uri.parse(pathOrUri)
+                  val openedByFd =
+                    if (uri.scheme.equals("content", ignoreCase = true)) {
+                      runCatching {
+                        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                          retriever.setDataSource(pfd.fileDescriptor)
+                          true
+                        } ?: false
+                      }.getOrDefault(false)
+                    } else {
+                      false
+                    }
+                  if (!openedByFd) {
+                    retriever.setDataSource(context, uri)
+                  }
+                }
+                val retrieverAlbum = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                allowSharedFallback =
+                  MusicArtworkPolicy.shouldAllowSharedAlbumArtFallback(
+                    albumTitle = retrieverAlbum,
+                    parentFolderName = MusicArtworkPolicy.parentFolderName(cleanPath),
+                  )
+                val pictureBytes = retriever.embeddedPicture
+                val resolvedArtwork =
+                  EmbeddedArtworkResolver.resolveEmbeddedArtwork(
+                    videoPath = cleanPath,
+                    retriever = retriever,
+                    embeddedPicture = pictureBytes,
+                    allowFolderSidecar = allowSharedFallback,
+                  )
+                MiniPlayerArtwork(
+                  bitmap = resolvedArtwork.bitmap,
+                  motionArtwork = EmbeddedMotionArtwork.selectedAnimatedBytes(
+                    explicitArtworkSelected = false,
+                    explicitArtworkBytes = null,
+                    embeddedPictureBytes = resolvedArtwork.embeddedPictureBytes,
+                    sidecarPath = resolvedArtwork.sidecarPath,
+                  ),
+                )
+              } finally {
+                runCatching { retriever.release() }
               }
-              val pictureBytes = retriever.embeddedPicture
-              val resolvedArtwork = EmbeddedArtworkResolver.resolveEmbeddedArtwork(cleanPath, retriever, pictureBytes)
-              MiniPlayerArtwork(
-                bitmap = resolvedArtwork.bitmap,
-                motionArtwork = EmbeddedMotionArtwork.selectedAnimatedBytes(
-                  explicitArtworkSelected = false,
-                  explicitArtworkBytes = null,
-                  embeddedPictureBytes = resolvedArtwork.embeddedPictureBytes,
-                  sidecarPath = resolvedArtwork.sidecarPath,
-                ),
-              )
-            } finally {
-              runCatching { retriever.release() }
-            }
+            }.getOrNull()
+          } else {
+            null
           }
-            .getOrNull()
+        val sharedAlbumArtFallback =
+          if (preferEmbeddedFirst && embeddedArtwork?.bitmap == null && allowSharedFallback) {
+            EmbeddedArtworkResolver.decodeArtworkUri(context, artworkUri)
+          } else {
+            null
+          }
         MiniPlayerArtwork(
-          bitmap = explicitArtwork ?: embeddedArtwork?.bitmap,
+          bitmap = explicitArtwork ?: embeddedArtwork?.bitmap ?: sharedAlbumArtFallback,
           motionArtwork = if (explicitArtworkSelected) {
             EmbeddedMotionArtwork.selectedAnimatedBytes(
               explicitArtworkSelected = true,
